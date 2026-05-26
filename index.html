@@ -460,6 +460,7 @@ select option{background:#1e293b;}
 .wx-risk-m{background:rgba(255,214,0,.15);color:var(--yellow);}
 .wx-risk-l{background:rgba(74,222,128,.15);color:#16A34A;}
 </style>
+
 </head>
 <body>
 
@@ -510,6 +511,11 @@ select option{background:#1e293b;}
     <div class="cf">
       <label>自動更新（分鐘）</label>
       <input type="text" id="cfRefresh" placeholder="5">
+    </div>
+    <div class="cf">
+      <label>API 金鑰（API Key）</label>
+      <input type="password" id="cfApiKey" placeholder="darryking" autocomplete="off">
+      <div class="cf-note">與 GAS Script Properties 中設定的 API_KEY 一致，預設為 darryking。</div>
     </div>
     <div class="cf">
       <label>Claude API Key（選填，進階 AI 分析）</label>
@@ -1038,12 +1044,34 @@ let actions = (JSON.parse(localStorage.getItem('ops_actions')||'[]')).map(a=>({
   priority: 'normal',
   ...a
 }));
+// 若從 GAS HtmlService 提供，強制使用注入的 URL（不管 localStorage 舊值）
+if(window._GAS_URL) {
+  try {
+    let _s = JSON.parse(localStorage.getItem('ops_cfg')||'{}');
+    _s.cfPerfId = window._GAS_URL;
+    localStorage.setItem('ops_cfg', JSON.stringify(_s));
+  } catch(e){}
+}
 let cfg = JSON.parse(localStorage.getItem('ops_cfg')||'{}');
+
+// GAS URL 輔助：自動附加 API Key
+function gasUrl(action, extra) {
+  const base = cfg?.cfPerfId?.trim();
+  if (!base) return '';
+  let url = base + '?action=' + (action||'all');
+  const key = cfg?.apiKey || 'darryking';
+  if (key) url += '&key=' + encodeURIComponent(key);
+  if (extra) url += '&' + extra;
+  return url;
+}
 let charts = {}, rfTimer = null, tgFilter = 'all', dateMode = 'yesterday';
 
 // ══ INIT ════════════════════════════════════════════════════════════════════
 window.onload = () => {
+  // 重新讀取（確保 _GAS_URL 注入已反映）
+  cfg = JSON.parse(localStorage.getItem('ops_cfg')||'{}');
   ['cfPerfId','cfPerfSheet','cfApptId','cfApptSheet','cfTargetId','cfKey','cfRefresh'].forEach(f=>{if(cfg[f])document.getElementById(f).value=cfg[f];});
+  if(cfg.apiKey) document.getElementById('cfApiKey').value=cfg.apiKey;
   document.getElementById('customDateStart').value = todayStr();
   document.getElementById('customDateEnd').value = todayStr();
   document.getElementById('customDateStart').addEventListener('change', ()=>{ updateDateLabel(); renderAll(); });
@@ -1075,7 +1103,7 @@ async function testGasConnection() {
   if (!url) { el.style.display='block'; el.style.background='rgba(244,63,94,.15)'; el.style.color='var(--danger)'; el.textContent='❌ 請先填入 Apps Script 網址'; return; }
   el.style.display='block'; el.style.background='rgba(255,214,0,.1)'; el.style.color='var(--yellow)'; el.textContent='⏳ 測試中...';
   try {
-    const res = await fetch(url + '?action=ping');
+    const res = await fetch(gasUrl('ping'));
     const text = await res.text();
     let json;
     try { json = JSON.parse(text); } catch(e) { json = null; }
@@ -1095,7 +1123,7 @@ async function testGasConnection() {
   }
 }
 function saveConfig(){
-  cfg={cfPerfId:gv('cfPerfId'),cfPerfSheet:gv('cfPerfSheet')||'4月(天)',cfApptId:gv('cfApptId'),cfApptSheet:gv('cfApptSheet')||'4月預約',cfTargetId:gv('cfTargetId'),cfKey:gv('cfKey'),cfRefresh:parseInt(gv('cfRefresh'))||5};
+  cfg={cfPerfId:gv('cfPerfId'),cfPerfSheet:gv('cfPerfSheet')||'4月(天)',cfApptId:gv('cfApptId'),cfApptSheet:gv('cfApptSheet')||'4月預約',cfTargetId:gv('cfTargetId'),cfKey:gv('cfKey'),apiKey:gv('cfApiKey')||'darryking',cfRefresh:parseInt(gv('cfRefresh'))||5};
   localStorage.setItem('ops_cfg',JSON.stringify(cfg));toggleConfig();syncData();
 }
 function gv(id){return document.getElementById(id).value.trim();}
@@ -1122,7 +1150,7 @@ function extractSheetId(val) {
 async function fetchHeavyData(url) {
   try {
     dbg('背景載入慢資料...');
-    const res  = await fetch(url + '?action=heavy');
+    const res  = await fetch(gasUrl('heavy'));
     const json = await res.json();
     if (!json.ok || !json.data) return;
     const d = json.data;
@@ -1161,8 +1189,7 @@ async function syncData(){
     // ── 情況A：業績欄填的是 Apps Script 網址 ──
     if (perfType === 'apps_script') {
       dbg('使用 Apps Script 模式，從 API 抓取所有資料...');
-      const url = perfInput.includes('?') ? perfInput : perfInput;
-      const res = await fetch(url);
+      const res = await fetch(gasUrl('all'));
       if (!res.ok) throw new Error(`Apps Script 回應 HTTP ${res.status}`);
       const json = await res.json();
       if (!json.ok) throw new Error('Apps Script 回傳錯誤：' + (json.error||'未知'));
@@ -1229,7 +1256,7 @@ async function syncData(){
 
 async function fetchCSV(sheetId, sheetName){
   const url=`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
-  const res=await fetch(url);
+  const res=await fetch(gasUrl('month','month='+monthStr));
   if(!res.ok) throw new Error(`HTTP ${res.status} — 請確認試算表已公開且 ID 正確`);
   return await res.text();
 }
@@ -3488,8 +3515,7 @@ async function runAI(){
   const scriptUrl = cfg.cfPerfId;
   if (scriptUrl && scriptUrl.includes('script.google.com')) {
     try {
-      const url = scriptUrl + (scriptUrl.includes('?') ? '&' : '?') + 'action=ai&t=' + Date.now();
-      const res = await fetch(url);
+      const res = await fetch(gasUrl('ai','t='+Date.now()));
       if (res.ok) {
         const json = await res.json();
         if (json.ok && json.data && json.data.analysis) {
@@ -4480,7 +4506,7 @@ ${rWashLines}`;
     p:  wkCompact(w1, p1, wash1),  // 上週
   };
 
-  fetch(gasUrl + '?action=weekAI&d=' + encodeURIComponent(JSON.stringify(payload)))
+  fetch(gasUrl('weekAI','d='+encodeURIComponent(JSON.stringify(payload))))
   .then(r => r.json())
   .then(data => {
     const text = data.data?.analysis || '';
@@ -5655,7 +5681,7 @@ async function fetchWeather(lat, lon) {
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}`
     + `&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,windspeed_10m_max`
     + `&current_weather=true&timezone=Asia%2FTaipei&forecast_days=14`;
-  const res  = await fetch(url);
+  const res  = await fetch(gasUrl('weather','city='+encodeURIComponent(cwaCity)));
   const data = await res.json();
   wxCache[key] = data;
   return data;
@@ -5739,7 +5765,7 @@ function markHandled(rowIndex, store){
   const btn=event.target;
   btn.textContent='處理中...';
   btn.disabled=true;
-  fetch(url+'?action=markHandled&row='+rowIndex+'&note='+encodeURIComponent(note)+'&_='+Date.now())
+  fetch(gasUrl('markHandled','row='+rowIndex+'&note='+encodeURIComponent(note)+'&_='+Date.now()))
     .then(r=>r.json()).then(d=>{
       if(d.ok){
         // 從 pendingReviews 移除這則
@@ -5779,8 +5805,8 @@ function loadRatingsFromSheet(){
   if(grid) grid.innerHTML='<div class="empty" style="grid-column:span 4;">載入中...</div>';
   // 同時抓評分和待處理低分評論
   Promise.all([
-    fetch(url+'?action=ratings&_='+Date.now()).then(r=>r.json()),
-    fetch(url+'?action=pendingReviews&_='+Date.now()).then(r=>r.json())
+    fetch(gasUrl('ratings','_='+Date.now())).then(r=>r.json()),
+    fetch(gasUrl('pendingReviews','_='+Date.now())).then(r=>r.json())
   ]).then(([rd, pd])=>{
     // 相容新舊兩種結構：新版={ratings:[],reviewUpdatedAt:''}，舊版=[]
     // ratings 資料（相容陣列和物件兩種格式）
@@ -5801,7 +5827,7 @@ function loadRatingsFromSheet(){
 
 function diagRatings(){
   const url=cfg?.cfPerfId?.trim();
-  fetch(url+'?action=ratings&_='+Date.now()).then(r=>r.json()).then(d=>{
+  fetch(gasUrl('ratings','_='+Date.now())).then(r=>r.json()).then(d=>{
     const rats=d?.data?.ratings||[];
     const msg=rats.slice(0,5).map(r=>r.store+':'+r.rating+'★ '+r.reviews+'則').join('\n');
     alert('筆數='+rats.length+'\n\n'+msg);
@@ -5822,7 +5848,7 @@ function refreshRatings(){
   if(!url){ alert('請先設定 Apps Script 網址'); return; }
   const btn=document.querySelector('[onclick="refreshRatings()"]');
   if(btn) btn.textContent='⏳ 更新中...';
-  fetch(url+'?action=ratings&_='+Date.now())
+  fetch(gasUrl('ratings','_='+Date.now()))
     .then(r=>r.json()).then(d=>{
       if(btn) btn.textContent='↻ 更新評分';
       if(d.ok&&d.data?.ratings?.length){
